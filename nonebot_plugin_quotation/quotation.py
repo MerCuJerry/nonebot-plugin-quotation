@@ -1,11 +1,13 @@
 import ssl
 import random
 import hashlib
-from json import JSONDecoder, JSONEncoder
+from json import JSONDecoder, JSONEncoder, JSONDecodeError
 from pathlib import Path
 
 from httpx import AsyncClient
 from nonebot import require
+
+from . import history
 
 require("nonebot_plugin_localstore")
 import nonebot_plugin_localstore as store
@@ -19,6 +21,10 @@ class NeedUpdateError(Exception):
     pass
 
 
+class EmptyQuotationError(Exception):
+    pass
+
+
 class DownloadImageError(Exception):
     pass
 
@@ -28,37 +34,66 @@ QUOTATION_CACHE_DIR = store.get_plugin_cache_dir()
 QUOTATION_CONFIG_DIR = store.get_plugin_config_dir()
 
 
+def _pictures(directory: Path) -> list[str]:
+    return [item.name for item in directory.iterdir() if item.is_file()]
+
+
+def _index(directory: Path) -> Path:
+    return QUOTATION_CONFIG_DIR / f"{directory.name}.json"
+
+
 async def init_quotation():
-    for QUO_DIR in QUOTATION_DATA_DIR.iterdir():
-        if not QUO_DIR.is_symlink():
-            (QUOTATION_CONFIG_DIR / str(QUO_DIR.name + ".json")).write_text(
-                JSONEncoder().encode([key.name for key in QUO_DIR.iterdir()]),
-                encoding="u8",
+    for directory in QUOTATION_DATA_DIR.iterdir():
+        if directory.is_dir() and not directory.is_symlink():
+            _index(directory).write_text(
+                JSONEncoder().encode(_pictures(directory)), encoding="u8"
             )
 
 
 async def send_quo(args: str) -> Path:
-    QUO_DIR = QUOTATION_DATA_DIR / args
-    ENSURE_THIS_PATH = (
-        (QUOTATION_CONFIG_DIR / str(args + ".json"))
-        if not QUO_DIR.is_symlink()
-        else (QUOTATION_CONFIG_DIR / str(QUO_DIR.readlink().name + ".json"))
-    )
+    directory = (QUOTATION_DATA_DIR / args).resolve()
+    index = _index(directory)
     try:
-        ensure_pic_use: list[str] = JSONDecoder().decode(
-            ENSURE_THIS_PATH.read_text(encoding="u8")
-        )
+        remaining = JSONDecoder().decode(index.read_text(encoding="u8"))
+        if not remaining:
+            remaining = _pictures(directory)
     except FileNotFoundError as e:
         raise NeedUpdateError() from e
+    if not remaining:
+        raise EmptyQuotationError()
+    name = random.choice(remaining)
+    remaining.remove(name)
+    index.write_text(JSONEncoder().encode(remaining), encoding="u8")
+    return directory / name
+
+
+def delete_quo(path: Path) -> bool:
+    # send_quo already resolved aliases. Reject a directory replaced since then.
+    directory = path.parent
+    if (
+        directory != directory.resolve()
+        or directory.parent != QUOTATION_DATA_DIR.resolve()
+    ):
+        raise ValueError("Invalid quotation directory")
+    index = _index(directory)
     try:
-        randompic = random.choice(ensure_pic_use)
-    except IndexError:
-        ensure_pic_use = [key.name for key in QUO_DIR.iterdir()]
-        randompic = random.choice(ensure_pic_use)
-    PIC_PATH: Path = QUO_DIR / randompic
-    ensure_pic_use.remove(randompic)
-    ENSURE_THIS_PATH.write_text(JSONEncoder().encode(ensure_pic_use), encoding="u8")
-    return PIC_PATH
+        remaining = JSONDecoder().decode(index.read_text(encoding="u8"))
+    except (FileNotFoundError, JSONDecodeError):
+        remaining = None
+    if not isinstance(remaining, list):
+        remaining = _pictures(directory) if directory.is_dir() else []
+
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        deleted = False
+    else:
+        deleted = True
+
+    history.forget(path)
+    remaining = [name for name in remaining if name != path.name]
+    index.write_text(JSONEncoder().encode(remaining), encoding="u8")
+    return deleted
 
 
 async def return_index() -> list[str]:

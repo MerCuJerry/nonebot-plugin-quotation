@@ -2,20 +2,22 @@ from nonebot import logger, require, get_plugin_config
 from pydantic import Field, BaseModel
 from nepattern import AnyString
 from arclet.alconna import Args, Alconna, CommandMeta
-from nonebot.params import Arg, Depends, Received
+from nonebot.params import Arg
 from nonebot.plugin import PluginMetadata, inherit_supported_adapters
 from nonebot.typing import T_State
 from nonebot.matcher import Matcher
-from nonebot.message import handle_event
 from nonebot.adapters import Bot, Event, Message, MessageTemplate
 
+from . import history
 from .quotation import (
     NeedUpdateError,
     AlreadyExistsError,
     DownloadImageError,
+    EmptyQuotationError,
     audit,
     save_pic,
     send_quo,
+    delete_quo,
     rename_pic,
     del_symlink,
     return_index,
@@ -27,7 +29,15 @@ from .quotation import (
 
 require("nonebot_plugin_alconna")
 from nonebot_plugin_alconna import Match, AlconnaMatch, AlconnaMatcher, on_alconna
-from nonebot_plugin_alconna.uniseg import Image, MsgId, Reply, UniMessage
+from nonebot_plugin_alconna.uniseg import (
+    Image,
+    MsgId,
+    Reply,
+    MsgTarget,
+    UniMessage,
+    OriginalUniMsg,
+    get_target,
+)
 from nonebot_plugin_alconna.extension import Extension
 
 
@@ -99,6 +109,17 @@ class QuotationTrustedUserPermissionExtension(Extension):
     async def permission_check(self, bot, event, medium) -> bool:
         return await perm_checker(bot, event)
 
+
+quotation_delete = on_alconna(
+    Alconna(
+        "删除语录",
+        meta=CommandMeta(description="回复图片删除语录", hide=True, hide_shortcut=True),
+    ),
+    extensions=[QuotationTrustedUserPermissionExtension()],
+    use_cmd_start=True,
+    priority=5,
+    block=True,
+)
 
 quotation_update = on_alconna(
     Alconna(
@@ -197,40 +218,44 @@ quotation_symlink_del = on_alconna(
 
 @quotation_matcher.handle()
 async def qm_handler(
-    matcher: AlconnaMatcher, person: Match[str], state: T_State, msg_id: MsgId
+    matcher: AlconnaMatcher, person: Match[str], msg_id: MsgId, bot: Bot, event: Event
 ):
     try:
         path = await send_quo(person.result)
-        state["quotation_last_path"] = path
-        await UniMessage([Reply(msg_id), Image(raw=path.read_bytes())]).send()
+        receipt = await UniMessage([Reply(msg_id), Image(raw=path.read_bytes())]).send()
+    except EmptyQuotationError:
+        await matcher.finish("暂无语录")
     except NeedUpdateError as e:
         logger.error(e)
         await matcher.finish("语录需要更新，请先执行更新操作")
     except Exception as e:
         logger.error(e)
         await matcher.finish("发生未知错误" + str(e))
-
-
-async def quotation_checker(
-    bot: Bot, event: Event = Received("delete_quote")
-) -> Event | None:
-    if event.get_message().extract_plain_text() == "删除语录" and await perm_checker(
-        bot, event
-    ):
-        return event
     else:
-        await handle_event(bot, event)
+        try:
+            reply = receipt.get_reply(0)
+            if reply and reply.id:
+                history.remember(bot, get_target(event, bot), reply.id, path)
+        except Exception as e:
+            logger.debug(f"Quotation receipt unavailable: {e}")
 
 
-@quotation_matcher.receive("delete_quote")
-async def quotation_receive(
-    matcher: Matcher, state: T_State, event: Event = Depends(quotation_checker)
+@quotation_delete.handle()
+async def quotation_delete_handler(
+    matcher: AlconnaMatcher, bot: Bot, target: MsgTarget, message: OriginalUniMsg
 ):
+    if not message.has(Reply):
+        await matcher.finish("请回复机器人发送的语录图片")
+    path = history.lookup(bot, target, message[Reply, 0].id)
+    if path is None:
+        await matcher.finish("未找到语录记录，可能已过期")
     try:
-        state["quotation_last_path"].unlink()
-        await matcher.finish("删除成功")
-    except FileNotFoundError:
-        await matcher.finish("文件未找到")
+        deleted = delete_quo(path)
+    except (OSError, ValueError) as e:
+        logger.error(e)
+        await matcher.finish("删除出错，请检查语录文件和索引")
+    else:
+        await matcher.finish("删除成功" if deleted else "文件未找到")
 
 
 @quotation_update.handle()

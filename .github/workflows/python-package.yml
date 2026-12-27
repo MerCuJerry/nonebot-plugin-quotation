@@ -33,3 +33,5 @@ jobs:
     - name: Running plugin
       run: |
         uv run test.py
+    - name: Test quotation deletion
+      run: uv run python3 -m unittest discover -s tests
